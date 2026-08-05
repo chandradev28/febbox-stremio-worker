@@ -2,13 +2,7 @@ import { febFetch, parseShareKey, testShare, testToken } from "./febbox"
 import { invalidateIndex } from "./library"
 import { activeTokens, poolStats, resetUsage, tokenIdFor } from "./pool"
 import { QuotaCounter } from "./quota"
-import {
-	buildManifest,
-	handleCatalog,
-	handleMeta,
-	handleStream,
-	parseExtras,
-} from "./stremio"
+import { buildManifest, handleCatalog, handleMeta, handleStream, parseExtras } from "./stremio"
 import { handleDl } from "./dl"
 import type { AddonConfig, DlPayload, Env, Rotation, ShareEntry, TokenEntry } from "./types"
 import { configurePage, statsPage } from "./ui"
@@ -21,10 +15,10 @@ import {
 	html,
 	json,
 	parseBytes,
+	randomId,
 	seal,
 	timingSafeEqual,
 	unseal,
-	randomId,
 } from "./util"
 
 export { QuotaCounter }
@@ -68,6 +62,10 @@ interface SaveBody {
 	crawl?: { maxFiles?: number; maxDepth?: number; ttlSeconds?: number }
 }
 
+/**
+ * Save handler. Nothing is persisted until FebBox itself has accepted every
+ * token and every share, so a bad cookie can never enter the pool.
+ */
 async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 	const body = (await request.json().catch(() => null)) as SaveBody | null
 	if (!body) return json({ ok: false, error: "Invalid JSON body" }, { status: 400 })
@@ -80,7 +78,7 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 	const rows = (body.tokens ?? []).slice(0, MAX_TOKENS)
 	if (!rows.length) return json({ ok: false, error: "Add at least one token" }, { status: 400 })
 
-	// resolve each row to an actual cookie value (blank means "keep the saved one")
+	// resolve each row to a real cookie value (blank means "keep the saved one")
 	const prepared = rows.map((row, i) => {
 		const typed = (row.token ?? "").trim()
 		const saved = row.id ? existing?.tokens.find((t) => t.id === row.id)?.token : undefined
@@ -95,7 +93,6 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 		}
 	})
 
-	// server side is authoritative: nothing is stored until FebBox accepts it
 	const tokenResults = await Promise.all(
 		prepared.map(async (p) => {
 			if (!p.value) return { label: p.label, ok: false, message: "Missing token value" }
@@ -115,14 +112,14 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 		.slice(0, MAX_SHARES)
 
 	if (!shareRows.length) {
-		return json(
-			{ ok: false, error: "Add at least one share link", tokenResults },
-			{ status: 400 },
-		)
+		return json({ ok: false, error: "Add at least one share link", tokenResults }, { status: 400 })
 	}
 
 	const shareResults = await Promise.all(
-		shareRows.map(async (s) => ({ key: s.key, ...(await testShare({ shareKey: s.key, pwd: s.pwd })) })),
+		shareRows.map(async (s) => ({
+			key: s.key,
+			...(await testShare({ shareKey: s.key, pwd: s.pwd })),
+		})),
 	)
 
 	if (tokenResults.some((r) => !r.ok) || shareResults.some((r) => !r.ok)) {
@@ -158,9 +155,9 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 		})
 	}
 
-	const base = defaultConfig(env)
+	const fallback = defaultConfig(env)
 	const cfg: AddonConfig = {
-		...base,
+		...fallback,
 		...(existing ?? {}),
 		v: 1,
 		createdAt: existing?.createdAt ?? Date.now(),
@@ -174,30 +171,31 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 			? Number(body.resetOffsetMinutes)
 			: (existing?.resetOffsetMinutes ?? 0),
 		crawl: {
-			maxFiles: Math.min(20000, Math.max(100, body.crawl?.maxFiles ?? base.crawl.maxFiles)),
-			maxDepth: Math.min(12, Math.max(1, body.crawl?.maxDepth ?? base.crawl.maxDepth)),
-			ttlSeconds: Math.max(60, body.crawl?.ttlSeconds ?? base.crawl.ttlSeconds),
+			maxFiles: Math.min(20000, Math.max(100, body.crawl?.maxFiles ?? fallback.crawl.maxFiles)),
+			maxDepth: Math.min(12, Math.max(1, body.crawl?.maxDepth ?? fallback.crawl.maxDepth)),
+			ttlSeconds: Math.max(60, body.crawl?.ttlSeconds ?? fallback.crawl.ttlSeconds),
 		},
 	}
 
 	const id = body.id ?? randomId(16)
 	await saveConfig(env, id, cfg)
-	// share set or crawl limits may have changed, drop the cached index
+	// the share set or crawl limits may have changed, so drop the cached index
 	if (existing) await invalidateIndex(env, cfg, id)
 
 	const origin = baseUrl(request, env)
 	const manifestUrl = `${origin}/c/${id}/manifest.json`
+	const webInstallUrl = `https://web.stremio.com/#/addons?addon=${encodeURIComponent(manifestUrl)}`
+
 	return json({
 		ok: true,
 		id,
 		manifestUrl,
 		installUrl: manifestUrl.replace(/^https?:\/\//, "stremio://"),
-		webInstallUrl: `https://web.stremio.com/#/addons?addon=${encodeURIComponent(manifestUrl)}`,
+		webInstallUrl,
 		configureUrl: `${origin}/c/${id}/configure`,
 		statsUrl: `${origin}/c/${id}/stats`,
 		tokenCount: tokens.length,
-		dailyPoolGb:
-			activeTokens(cfg).reduce((a, t) => a + t.dailyLimitBytes, 0) / GIB,
+		dailyPoolGb: activeTokens(cfg).reduce((a, t) => a + t.dailyLimitBytes, 0) / GIB,
 		tokenResults,
 		shareResults,
 	})
@@ -221,7 +219,7 @@ async function handleConfigRoutes(args: {
 		})
 	}
 
-	if (rest === "/configure" || rest === "/configure/") {
+	if (rest === "/configure") {
 		return html(
 			configurePage({
 				base,
@@ -237,8 +235,8 @@ async function handleConfigRoutes(args: {
 	if (rest === "/api/stats") return json(await poolStats(env, configId, cfg))
 
 	if (rest === "/api/reindex") {
-		const n = await invalidateIndex(env, cfg, configId)
-		return json({ ok: true, cleared: n })
+		const cleared = await invalidateIndex(env, cfg, configId)
+		return json({ ok: true, cleared })
 	}
 
 	if (rest === "/api/reset-usage") {
@@ -246,19 +244,17 @@ async function handleConfigRoutes(args: {
 		return json({ ok: true })
 	}
 
-	// raw FebBox passthrough, for when an endpoint shape changes
+	// raw FebBox passthrough, for when an endpoint shape changes upstream
 	if (rest === "/api/debug") {
 		const url = new URL(request.url)
 		const path = url.searchParams.get("path") || "/console/user_info"
 		if (!path.startsWith("/")) return json({ error: "path must start with /" }, { status: 400 })
 		const tokenId = url.searchParams.get("tokenId")
-		const entry = tokenId
-			? cfg.tokens.find((t) => t.id === tokenId)
-			: activeTokens(cfg)[0]
+		const entry = tokenId ? cfg.tokens.find((t) => t.id === tokenId) : activeTokens(cfg)[0]
 		const query: Record<string, string> = {}
-		for (const [k, v] of url.searchParams) {
-			if (k !== "path" && k !== "tokenId") query[k] = v
-		}
+		url.searchParams.forEach((value, key) => {
+			if (key !== "path" && key !== "tokenId") query[key] = value
+		})
 		const res = await febFetch(path, { token: entry?.token, query })
 		const text = await res.text()
 		return json({
@@ -339,7 +335,7 @@ export default {
 			return json(
 				{
 					error:
-						"CONFIG_SECRET is not set. Run `npx wrangler secret put CONFIG_SECRET` (or add it to .dev.vars for local dev).",
+						"CONFIG_SECRET is not set. Run `npx wrangler secret put CONFIG_SECRET`, or add it to .dev.vars for local dev.",
 				},
 				{ status: 500 },
 			)
@@ -406,10 +402,7 @@ export default {
 
 			return json({ error: "Not found", hint: "Start at /configure" }, { status: 404 })
 		} catch (err) {
-			return json(
-				{ error: "Worker error", message: (err as Error).message },
-				{ status: 500 },
-			)
+			return json({ error: "Worker error", message: (err as Error).message }, { status: 500 })
 		}
 	},
 }
