@@ -2,58 +2,63 @@ import type { AddonConfig, Env, TokenEntry } from "./types"
 import type { PickResponse } from "./quota"
 import { dayKey, sha256Hex } from "./util"
 
+/** Durable Object stubs need an absolute url; the host is arbitrary. */
+const DO_ORIGIN = "https://quota.internal"
+
 function stub(env: Env, configId: string): DurableObjectStub {
 	return env.QUOTA.get(env.QUOTA.idFromName(`cfg:${configId}`))
 }
 
-async function call<T>(
-	env: Env,
-	configId: string,
-	path: string,
-	init?: RequestInit,
-): Promise<T> {
-	const res = await stub(env, configId).fetch(`https://quota${path}`, init)
+async function call<T>(env: Env, configId: string, path: string, init?: RequestInit): Promise<T> {
+	const res = await stub(env, configId).fetch(`${DO_ORIGIN}${path}`, init)
 	return (await res.json()) as T
 }
 
+function post(body: unknown): RequestInit {
+	return {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	}
+}
+
 export function activeTokens(cfg: AddonConfig): TokenEntry[] {
-	return cfg.tokens.filter((t) => t.enabled && t.token && t.check?.ok !== false)
+	return cfg.tokens.filter((t) => t.enabled && t.token)
 }
 
 export async function tokenIdFor(token: string): Promise<string> {
 	return sha256Hex(`tok:${token}`, 12)
 }
 
-export interface PickedToken {
-	entry: TokenEntry
-	pick: PickResponse
-}
-
 /**
  * Choose which FebBox account should serve this playback.
- * `expectedBytes` is the file size we are about to hand out, so a token is only
- * used when it still has room for the whole file.
+ * `expectedBytes` is what we are about to hand out, so a token is only picked
+ * when it still has room for the whole transfer.
  */
 export async function pickToken(
 	env: Env,
 	configId: string,
 	cfg: AddonConfig,
-	opts: { expectedBytes?: number; stickyKey?: string } = {},
+	opts: { expectedBytes?: number; stickyKey?: string; exclude?: string[] } = {},
 ): Promise<{ ok: true; entry: TokenEntry; pick: PickResponse } | { ok: false; pick: PickResponse }> {
-	const tokens = activeTokens(cfg)
-	if (!tokens.length) return { ok: false, pick: { ok: false, reason: "no-tokens" } }
+	const exclude = new Set(opts.exclude ?? [])
+	const tokens = activeTokens(cfg).filter((t) => !exclude.has(t.id))
+	if (!tokens.length) {
+		return { ok: false, pick: { ok: false, reason: exclude.size ? "no-tokens-left" : "no-tokens" } }
+	}
 
-	const pick = await call<PickResponse>(env, configId, "/pick", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({
+	const pick = await call<PickResponse>(
+		env,
+		configId,
+		"/pick",
+		post({
 			day: dayKey(cfg.resetOffsetMinutes),
-			need: Math.max(0, opts.expectedBytes ?? 0),
+			need: Math.max(0, Math.round(opts.expectedBytes ?? 0)),
 			rotation: cfg.rotation,
 			stickyKey: opts.stickyKey,
 			candidates: tokens.map((t) => ({ id: t.id, limit: t.dailyLimitBytes })),
 		}),
-	})
+	)
 
 	if (!pick.ok || !pick.tokenId) return { ok: false, pick }
 	const entry = tokens.find((t) => t.id === pick.tokenId)
@@ -68,12 +73,8 @@ export async function addUsage(
 	tokenId: string,
 	bytes: number,
 ): Promise<void> {
-	if (bytes <= 0) return
-	await call(env, configId, "/add", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ day: dayKey(cfg.resetOffsetMinutes), id: tokenId, bytes }),
-	})
+	if (!(bytes > 0)) return
+	await call(env, configId, "/add", post({ day: dayKey(cfg.resetOffsetMinutes), id: tokenId, bytes }))
 }
 
 /** Put a token in the penalty box after an upstream failure. */
@@ -83,29 +84,20 @@ export async function penalizeToken(
 	tokenId: string,
 	ms?: number,
 ): Promise<void> {
-	await call(env, configId, "/penalize", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ id: tokenId, ms }),
-	})
+	await call(env, configId, "/penalize", post({ id: tokenId, ms }))
 }
 
-export async function releaseSticky(
-	env: Env,
-	configId: string,
-	stickyKey: string,
-): Promise<void> {
-	await call(env, configId, "/release", {
-		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ stickyKey }),
-	})
+export async function releaseSticky(env: Env, configId: string, stickyKey: string): Promise<void> {
+	await call(env, configId, "/release", post({ stickyKey }))
 }
 
 export interface PoolStats {
 	day: string
+	rotation: string
+	mode: "exact (proxied)" | "estimate (redirect)"
 	totalLimit: number
 	totalUsed: number
+	totalRemaining: number
 	tokens: Array<{
 		id: string
 		label: string
@@ -119,11 +111,7 @@ export interface PoolStats {
 	}>
 }
 
-export async function poolStats(
-	env: Env,
-	configId: string,
-	cfg: AddonConfig,
-): Promise<PoolStats> {
+export async function poolStats(env: Env, configId: string, cfg: AddonConfig): Promise<PoolStats> {
 	const day = dayKey(cfg.resetOffsetMinutes)
 	const res = await call<{ usage: Record<string, number>; cooling: Record<string, number> }>(
 		env,
@@ -144,10 +132,16 @@ export async function poolStats(
 			coolingUntil: res.cooling?.[t.id],
 		}
 	})
+	const enabled = tokens.filter((t) => t.enabled)
+	const totalLimit = enabled.reduce((a, t) => a + t.limit, 0)
+	const totalUsed = tokens.reduce((a, t) => a + t.used, 0)
 	return {
 		day,
-		totalLimit: tokens.filter((t) => t.enabled).reduce((a, t) => a + t.limit, 0),
-		totalUsed: tokens.reduce((a, t) => a + t.used, 0),
+		rotation: cfg.rotation,
+		mode: cfg.proxyStreams ? "exact (proxied)" : "estimate (redirect)",
+		totalLimit,
+		totalUsed,
+		totalRemaining: Math.max(0, totalLimit - totalUsed),
 		tokens,
 	}
 }
