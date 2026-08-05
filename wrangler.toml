@@ -1,0 +1,39 @@
+name = "febbox-stremio"
+main = "src/index.ts"
+compatibility_date = "2025-02-04"
+
+[observability]
+enabled = true
+
+# ---------------------------------------------------------------------------
+# KV: run `npx wrangler kv namespace create CONFIGS` and `... create CACHE`
+# then paste the returned ids below.
+# ---------------------------------------------------------------------------
+[[kv_namespaces]]
+binding = "CONFIGS"
+id = "REPLACE_WITH_CONFIGS_KV_ID"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "REPLACE_WITH_CACHE_KV_ID"
+
+# ---------------------------------------------------------------------------
+# Durable Object: per-install daily byte counter used for token rotation.
+# ---------------------------------------------------------------------------
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "QuotaCounter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QuotaCounter"]
+
+[vars]
+ADDON_NAME = "FebBox"
+# 10 GiB default per-token daily allowance
+DEFAULT_DAILY_LIMIT_BYTES = "10737418240"
+# Optional: set to your final worker URL, e.g. "https://febbox-stremio.you.workers.dev"
+PUBLIC_URL = ""
+
+# CONFIG_SECRET must be set as a secret, never as a var:
+#   npx wrangler secret put CONFIG_SECRET
