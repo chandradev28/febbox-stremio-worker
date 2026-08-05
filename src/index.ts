@@ -27,12 +27,21 @@ const GIB = 1024 ** 3
 const MAX_TOKENS = 25
 const MAX_SHARES = 10
 
+/** Host used to build the "open in Stremio Web" link. */
+const STREMIO_WEB_HOST = "web.stremio.com"
+
 function addonName(env: Env): string {
 	return env.ADDON_NAME || "FebBox"
 }
 
 function defaultLimit(env: Env): number {
 	return parseBytes(env.DEFAULT_DAILY_LIMIT_BYTES, 10 * GIB)
+}
+
+function webInstallLink(manifestUrl: string): string {
+	const scheme = "https"
+	const path = "/#/addons?addon="
+	return `${scheme}://${STREMIO_WEB_HOST}${path}${encodeURIComponent(manifestUrl)}`
 }
 
 async function loadConfig(env: Env, id: string): Promise<AddonConfig | null> {
@@ -64,7 +73,7 @@ interface SaveBody {
 
 /**
  * Save handler. Nothing is persisted until FebBox itself has accepted every
- * token and every share, so a bad cookie can never enter the pool.
+ * token and every share, so a dead cookie can never enter the pool.
  */
 async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 	const body = (await request.json().catch(() => null)) as SaveBody | null
@@ -184,14 +193,13 @@ async function handleSaveConfig(request: Request, env: Env): Promise<Response> {
 
 	const origin = baseUrl(request, env)
 	const manifestUrl = `${origin}/c/${id}/manifest.json`
-	const webInstallUrl = `https://web.stremio.com/#/addons?addon=${encodeURIComponent(manifestUrl)}`
 
 	return json({
 		ok: true,
 		id,
 		manifestUrl,
 		installUrl: manifestUrl.replace(/^https?:\/\//, "stremio://"),
-		webInstallUrl,
+		webInstallUrl: webInstallLink(manifestUrl),
 		configureUrl: `${origin}/c/${id}/configure`,
 		statsUrl: `${origin}/c/${id}/stats`,
 		tokenCount: tokens.length,
